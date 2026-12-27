@@ -11,6 +11,7 @@
 //! Inspired by Oracle1's "Iron Sharpens Iron" tiered trust model.
 //! Designed to work with plato-unified-belief scores.
 
+#![forbid(unsafe_code)]
 /// Compiles the README example.
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
