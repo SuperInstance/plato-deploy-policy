@@ -644,6 +644,16 @@ mod tests {
     }
 
     #[test]
+    fn test_relevance_has_no_floor() {
+        // README worked example: (0.9, 0.9, 0.2) is Monitored, not gated.
+        let policy = DeployPolicy::default();
+        let d = policy.classify(0.9, 0.9, 0.2);
+        assert_eq!(d.tier, Tier::Monitored);
+        // Exact boundary: (1, 1,  0.512) has composite 0.8 and is Live.
+        assert_eq!(policy.classify(1.0, 1.0, 0.512).tier, Tier::Live);
+    }
+
+    #[test]
     fn test_out_of_range_input_needs_a_human() {
         let policy = DeployPolicy::default();
         for bad in [10.0, -1.0, f32::NAN, f32::INFINITY] {
