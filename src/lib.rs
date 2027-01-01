@@ -116,7 +116,11 @@ impl Default for DeployPolicy {
 impl DeployPolicy {
     /// Create a policy with custom thresholds
     pub fn new(live: f32, human: f32) -> Self {
-        Self { live_threshold: live, human_threshold: human, ..Default::default() }
+        Self {
+            live_threshold: live,
+            human_threshold: human,
+            ..Default::default()
+        }
     }
 
     /// Classify a change into a deployment tier based on belief scores.
@@ -127,39 +131,72 @@ impl DeployPolicy {
         // Absolute floor check — if any dimension is too low, block
         if confidence < self.absolute_min_confidence {
             return DeployDecision {
-                tier: Tier::HumanGated, confidence, trust, relevance,
-                reason: format!("confidence {:.2} below floor {:.2}", confidence, self.absolute_min_confidence),
-                requires_human: true, rollout_pct: 0,
+                tier: Tier::HumanGated,
+                confidence,
+                trust,
+                relevance,
+                reason: format!(
+                    "confidence {:.2} below floor {:.2}",
+                    confidence, self.absolute_min_confidence
+                ),
+                requires_human: true,
+                rollout_pct: 0,
             };
         }
         if trust < self.absolute_min_trust {
             return DeployDecision {
-                tier: Tier::HumanGated, confidence, trust, relevance,
-                reason: format!("trust {:.2} below floor {:.2}", trust, self.absolute_min_trust),
-                requires_human: true, rollout_pct: 0,
+                tier: Tier::HumanGated,
+                confidence,
+                trust,
+                relevance,
+                reason: format!(
+                    "trust {:.2} below floor {:.2}",
+                    trust, self.absolute_min_trust
+                ),
+                requires_human: true,
+                rollout_pct: 0,
             };
         }
 
         // Tier classification based on composite belief
         if composite >= self.live_threshold {
             DeployDecision {
-                tier: Tier::Live, confidence, trust, relevance,
-                reason: format!("composite {:.3} ≥ live threshold {:.1}", composite, self.live_threshold),
-                requires_human: false, rollout_pct: 100,
+                tier: Tier::Live,
+                confidence,
+                trust,
+                relevance,
+                reason: format!(
+                    "composite {:.3} ≥ live threshold {:.1}",
+                    composite, self.live_threshold
+                ),
+                requires_human: false,
+                rollout_pct: 100,
             }
         } else if composite >= self.human_threshold {
             DeployDecision {
-                tier: Tier::Monitored, confidence, trust, relevance,
-                reason: format!("composite {:.3} in monitored range [{:.1}, {:.1})",
-                    composite, self.human_threshold, self.live_threshold),
+                tier: Tier::Monitored,
+                confidence,
+                trust,
+                relevance,
+                reason: format!(
+                    "composite {:.3} in monitored range [{:.1}, {:.1})",
+                    composite, self.human_threshold, self.live_threshold
+                ),
                 requires_human: false,
                 rollout_pct: self.monitored_start_pct,
             }
         } else {
             DeployDecision {
-                tier: Tier::HumanGated, confidence, trust, relevance,
-                reason: format!("composite {:.3} < human threshold {:.1}", composite, self.human_threshold),
-                requires_human: true, rollout_pct: 0,
+                tier: Tier::HumanGated,
+                confidence,
+                trust,
+                relevance,
+                reason: format!(
+                    "composite {:.3} < human threshold {:.1}",
+                    composite, self.human_threshold
+                ),
+                requires_human: true,
+                rollout_pct: 0,
             }
         }
     }
@@ -217,7 +254,11 @@ pub struct DeployLedger {
 
 impl DeployLedger {
     pub fn new(policy: DeployPolicy) -> Self {
-        Self { records: std::collections::HashMap::new(), next_id: 1, policy }
+        Self {
+            records: std::collections::HashMap::new(),
+            next_id: 1,
+            policy,
+        }
     }
 
     /// Submit a new change for deployment classification.
@@ -228,10 +269,18 @@ impl DeployLedger {
         self.next_id += 1;
 
         let now = nanos_now();
-        self.records.insert(id, DeployRecord {
-            id, tier: decision.tier, rollout_pct: decision.rollout_pct,
-            ticks_observed: 0, deployed_at: now, promoted_at: None, rolled_back: false,
-        });
+        self.records.insert(
+            id,
+            DeployRecord {
+                id,
+                tier: decision.tier,
+                rollout_pct: decision.rollout_pct,
+                ticks_observed: 0,
+                deployed_at: now,
+                promoted_at: None,
+                rolled_back: false,
+            },
+        );
 
         (id, decision)
     }
@@ -239,11 +288,16 @@ impl DeployLedger {
     /// Tick observation for a deployment. Returns new rollout % if promoted, None if not ready.
     pub fn tick(&mut self, id: u64) -> Option<u8> {
         let record = self.records.get_mut(&id)?;
-        if record.rolled_back { return None; }
+        if record.rolled_back {
+            return None;
+        }
         record.ticks_observed += 1;
 
         if record.tier == Tier::Monitored {
-            if let Some(new_pct) = self.policy.promote(record.rollout_pct, record.ticks_observed) {
+            if let Some(new_pct) = self
+                .policy
+                .promote(record.rollout_pct, record.ticks_observed)
+            {
                 if new_pct >= 100 {
                     record.tier = Tier::Live;
                     record.rollout_pct = 100;
@@ -274,7 +328,10 @@ impl DeployLedger {
 
     /// Get all deployments in a tier.
     pub fn by_tier(&self, tier: Tier) -> Vec<&DeployRecord> {
-        self.records.values().filter(|r| r.tier == tier && !r.rolled_back).collect()
+        self.records
+            .values()
+            .filter(|r| r.tier == tier && !r.rolled_back)
+            .collect()
     }
 
     /// Total active deployments
@@ -290,7 +347,8 @@ impl DeployLedger {
 
 fn nanos_now() -> u64 {
     use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now().duration_since(UNIX_EPOCH)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0)
 }
@@ -306,7 +364,9 @@ mod tests {
         assert_eq!(Tier::Live.risk_level(), 1);
         assert_eq!(Tier::Monitored.risk_level(), 2);
         assert_eq!(Tier::HumanGated.risk_level(), 3);
-        assert!(Tier::Live.minimum_observation_ticks() < Tier::Monitored.minimum_observation_ticks());
+        assert!(
+            Tier::Live.minimum_observation_ticks() < Tier::Monitored.minimum_observation_ticks()
+        );
     }
 
     #[test]
@@ -428,7 +488,9 @@ mod tests {
         let (id, _) = ledger.submit(0.7, 0.7, 0.7); // Monitored
 
         // Tick 49 times — not enough
-        for _ in 0..49 { assert!(ledger.tick(id).is_none()); }
+        for _ in 0..49 {
+            assert!(ledger.tick(id).is_none());
+        }
 
         // Tick 50 — should promote
         let result = ledger.tick(id);
