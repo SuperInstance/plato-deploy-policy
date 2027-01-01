@@ -1,22 +1,31 @@
 //! plato-deploy-policy — Tiered deployment policy
 //!
-//! Routes changes through three deployment tiers based on belief scores:
-//! - Tier 1 (Live): High belief → auto-deploy, A/B test, instant rollback
-//! - Tier 2 (Monitored): Medium belief → shadow mode, graduated rollout
-//! - Tier 3 (Human-Gated): Low belief → simulation first, human approval
+//! Sorts changes into three tiers from belief scores you supply, and counts
+//! observation ticks. It deploys, measures and tests nothing itself: acting on a
+//! tier, checking health and calling [`DeployLedger::rollback`] are your job.
+//!
+//! - Tier 1 (Live): high belief, no human needed
+//! - Tier 2 (Monitored): medium belief, graduated rollout percentage
+//! - Tier 3 (Human-Gated): low belief, a human must approve
 //!
 //! Inspired by Oracle1's "Iron Sharpens Iron" tiered trust model.
 //! Designed to work with plato-unified-belief scores.
+
+#![forbid(unsafe_code)]
+/// Compiles the README example.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+pub struct ReadmeDoctests;
 
 // ── Deployment Tier ─────────────────────────────────────
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Tier {
-    /// Auto-deploy, A/B testing, instant rollback. Cost of failure is LOW.
+    /// May deploy without a human. Cost of failure is LOW.
     Live,
-    /// Shadow mode, graduated rollout, backtesting. Cost of failure is MEDIUM.
+    /// Graduated rollout. Cost of failure is MEDIUM.
     Monitored,
-    /// Simulation first, human approval, hot standby. Cost of failure is HIGH.
+    /// Needs human approval. Cost of failure is HIGH.
     HumanGated,
 }
 
@@ -91,7 +100,7 @@ pub struct DeployPolicy {
 
     /// Graduated rollout starting percentage for monitored tier
     pub monitored_start_pct: u8,
-    /// Graduated rollout increment per observation tick
+    /// Percentage added after each full observation period
     pub monitored_increment: u8,
 
     /// Minimum confidence for ANY deployment (floor)
@@ -125,8 +134,40 @@ impl DeployPolicy {
 
     /// Classify a change into a deployment tier based on belief scores.
     /// Returns DeployDecision with tier, rollout info, and reasoning.
+    ///
+    /// Scores outside 0.0-1.0 or not a number, and a policy that cannot be
+    /// applied (non-finite values, `live_threshold < human_threshold`, a start
+    /// percentage above 100), are all sent to a human.
     pub fn classify(&self, confidence: f32, trust: f32, relevance: f32) -> DeployDecision {
         let composite = (confidence * trust * relevance).powf(1.0 / 3.0);
+
+        let limits = [
+            self.live_threshold,
+            self.human_threshold,
+            self.absolute_min_confidence,
+            self.absolute_min_trust,
+        ];
+        let policy_ok = limits.iter().all(|v| v.is_finite())
+            && self.live_threshold >= self.human_threshold
+            && self.monitored_start_pct <= 100;
+        let scores_ok = [confidence, trust, relevance]
+            .iter()
+            .all(|v| (0.0..=1.0).contains(v));
+        if !policy_ok || !scores_ok {
+            return DeployDecision {
+                tier: Tier::HumanGated,
+                confidence,
+                trust,
+                relevance,
+                reason: if scores_ok {
+                    "policy is not valid".to_string()
+                } else {
+                    "a score is outside 0.0-1.0".to_string()
+                },
+                requires_human: true,
+                rollout_pct: 0,
+            };
+        }
 
         // Absolute floor check — if any dimension is too low, block
         if confidence < self.absolute_min_confidence {
@@ -203,9 +244,13 @@ impl DeployPolicy {
 
     /// Promote a monitored change: increase rollout percentage.
     /// Returns new percentage (capped at 100).
-    /// Returns None if not in monitored tier.
+    /// Returns None if there is no rollout to increase (0 or 100 percent and up),
+    /// or if `observation_ticks` at this stage are too few.
     pub fn promote(&self, current_pct: u8, observation_ticks: u32) -> Option<u8> {
-        if observation_ticks < Tier::Monitored.minimum_observation_ticks() {
+        if current_pct == 0
+            || current_pct >= 100
+            || observation_ticks < Tier::Monitored.minimum_observation_ticks()
+        {
             return None; // Not enough observation yet
         }
         let new_pct = (current_pct as u32 + self.monitored_increment as u32).min(100) as u8;
@@ -237,6 +282,7 @@ pub struct DeployRecord {
     pub id: u64,
     pub tier: Tier,
     pub rollout_pct: u8,
+    /// Ticks seen at the current rollout stage.
     pub ticks_observed: u32,
     pub deployed_at: u64, // nanosecond timestamp
     pub promoted_at: Option<u64>,
@@ -245,7 +291,7 @@ pub struct DeployRecord {
 
 // ── Deployment Ledger ────────────────────────────────────
 
-/// Persistent deployment tracking with promotion/demotion logic.
+/// In-memory deployment tracking with promotion/demotion logic.
 pub struct DeployLedger {
     records: std::collections::HashMap<u64, DeployRecord>,
     next_id: u64,
@@ -285,13 +331,16 @@ impl DeployLedger {
         (id, decision)
     }
 
+    /// Count one observation that found nothing wrong. Every rollout stage needs
+    /// its own full period. This checks nothing: call it only after your checks.
+    ///
     /// Tick observation for a deployment. Returns new rollout % if promoted, None if not ready.
     pub fn tick(&mut self, id: u64) -> Option<u8> {
         let record = self.records.get_mut(&id)?;
         if record.rolled_back {
             return None;
         }
-        record.ticks_observed += 1;
+        record.ticks_observed = record.ticks_observed.saturating_add(1);
 
         if record.tier == Tier::Monitored {
             if let Some(new_pct) = self
@@ -305,6 +354,7 @@ impl DeployLedger {
                 } else {
                     record.rollout_pct = new_pct;
                 }
+                record.ticks_observed = 0;
                 return Some(new_pct);
             }
         }
@@ -328,10 +378,13 @@ impl DeployLedger {
 
     /// Get all deployments in a tier.
     pub fn by_tier(&self, tier: Tier) -> Vec<&DeployRecord> {
-        self.records
+        let mut found: Vec<&DeployRecord> = self
+            .records
             .values()
             .filter(|r| r.tier == tier && !r.rolled_back)
-            .collect()
+            .collect();
+        found.sort_by_key(|r| r.id);
+        found
     }
 
     /// Total active deployments
@@ -510,8 +563,8 @@ mod tests {
     fn test_ledger_by_tier() {
         let mut ledger = DeployLedger::new(DeployPolicy::default());
         let (id1, _) = ledger.submit(0.9, 0.9, 0.9);
-        let (id2, _) = ledger.submit(0.7, 0.7, 0.7);
-        let (id3, _) = ledger.submit(0.2, 0.2, 0.2);
+        let (_id2, _) = ledger.submit(0.7, 0.7, 0.7);
+        let (_id3, _) = ledger.submit(0.2, 0.2, 0.2);
 
         assert_eq!(ledger.by_tier(Tier::Live).len(), 1);
         assert_eq!(ledger.by_tier(Tier::Monitored).len(), 1);
@@ -559,5 +612,78 @@ mod tests {
 
         let d2 = policy.classify(0.5, 0.5, 0.5); // composite = 0.5 = human_threshold
         assert_eq!(d2.tier, Tier::Monitored); // >= human_threshold
+    }
+
+    /// Each rollout stage needs its own 50 ticks. Compared with a plain count,
+    /// for random start percentages and increments, seed fixed.
+    #[test]
+    fn test_each_stage_is_observed_again() {
+        let mut seed = 7u64;
+        let mut rnd = |k: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 33) % k
+        };
+        for _ in 0..50 {
+            let (start, step) = (1 + rnd(90) as u8, 1 + rnd(60) as u8);
+            let policy = DeployPolicy {
+                monitored_start_pct: start,
+                monitored_increment: step,
+                ..DeployPolicy::default()
+            };
+            let mut ledger = DeployLedger::new(policy);
+            let (id, _) = ledger.submit(0.6, 0.6, 0.6);
+            for t in 1..=600u32 {
+                ledger.tick(id);
+                let want = (start as u32 + (t / 50) * step as u32).min(100);
+                assert_eq!(
+                    ledger.status(id).unwrap().rollout_pct as u32,
+                    want,
+                    "tick {t}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_relevance_has_no_floor() {
+        // README worked example: (0.9, 0.9, 0.2) is Monitored, not gated.
+        let policy = DeployPolicy::default();
+        let d = policy.classify(0.9, 0.9, 0.2);
+        assert_eq!(d.tier, Tier::Monitored);
+        // Exact boundary: (1, 1,  0.512) has composite 0.8 and is Live.
+        assert_eq!(policy.classify(1.0, 1.0, 0.512).tier, Tier::Live);
+    }
+
+    #[test]
+    fn test_out_of_range_input_needs_a_human() {
+        let policy = DeployPolicy::default();
+        for bad in [10.0, -1.0, f32::NAN, f32::INFINITY] {
+            for d in [
+                policy.classify(bad, 0.9, 0.9),
+                policy.classify(0.9, bad, 0.9),
+                policy.classify(0.9, 0.9, bad),
+            ] {
+                assert!(d.requires_human, "{bad}");
+                assert_eq!(d.deployment_percentage(), 0);
+            }
+        }
+        assert!(policy.classify(10.0, 0.3, 0.5).requires_human);
+        // A policy that cannot be applied gates everything.
+        for broken in [
+            DeployPolicy::new(f32::NAN, 0.5),
+            DeployPolicy::new(0.4, 0.6),
+            DeployPolicy {
+                absolute_min_trust: f32::NAN,
+                ..DeployPolicy::default()
+            },
+            DeployPolicy {
+                monitored_start_pct: 200,
+                ..DeployPolicy::default()
+            },
+        ] {
+            assert!(broken.classify(0.9, 0.9, 0.9).requires_human);
+        }
+        assert_eq!(policy.promote(0, 100), None);
+        assert_eq!(policy.promote(100, 100), None);
     }
 }

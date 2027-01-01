@@ -1,4 +1,50 @@
-name: Rust CI
+# CI for plato-deploy-policy — the gates a deployment policy must not ship without.
+#
+# What this workflow protects: the crate decides whether a change is deployed
+# automatically (Live), deployed in stages (Monitored), or stopped for a human
+# (HumanGated). A wrong tier is a wrong deployment, so the crate must build
+# clean, must not warn under clippy, and must keep every test passing.
+#
+# The push trigger matches EVERY branch name, and that breadth is deliberate —
+# a push filter that matches too much is a security problem, so it is worth
+# saying exactly what it means here:
+#
+#   * on.push.branches filters on the BRANCH THAT WAS PUSHED. The pattern '*'
+#     matches zero or more characters but NOT '/' (GitHub's filter-pattern
+#     cheat sheet), so '*' never matched a slashed name such as 'feature/login'
+#     and a push to it triggered nothing. '**' matches any character including
+#     '/', so every branch now triggers.
+#   * on.pull_request.branches filters on the BASE branch, not the head. It
+#     stays '[ main, master ]' — the base branches this repo accepts. It is
+#     deliberately NOT widened.
+#   * Because the push trigger now fires on every branch, the token the
+#     workflow runs with is pinned explicitly to 'contents: read' rather than
+#     inherited from whatever the repository default happens to be. A push
+#     filter that matches too much PLUS an unpinned token is how a CI
+#     workflow becomes a write-capable one; pinning the scope is what makes
+#     the broad trigger safe.
+#
+# Rules this file obeys:
+#   * First-party actions only: actions/checkout@v7. The v4 pin this file
+#     carried targeted Node 20, which the runners now force onto Node 24 and
+#     will eventually remove. The v7 major was verified to resolve AND to have
+#     a published release before the pin was written:
+#       actions/checkout v7 -> v7.0.1   (ref refs/tags/v7)
+#   * No third-party actions. The old dtolnay/rust-toolchain pin was replaced
+#     by the runner's own rustup: the hosted runners ship stable with the
+#     clippy and rustfmt components, so no action needs to install a
+#     toolchain. (rust-lang/simple-setup-rust does not exist — it is a
+#     phantom.)
+#   * permissions: contents: read.
+#   * Runner ubuntu-24.04.
+#   * MSRV: this crate declares NO rust-version in Cargo.toml. The house rule
+#     is to read a crate's MSRV from its own manifest and never invent one, so
+#     there is NO MSRV job here. The crate is edition 2021 with zero external
+#     dependencies.
+#   * The gates are not weakened: fmt --check, clippy -D warnings, build and
+#     test all still run, and they now run with --locked so the committed
+#     Cargo.lock is the one that was tested.
+name: ci
 
 on:
   push:
@@ -6,23 +52,35 @@ on:
   pull_request:
     branches: [ main, master ]
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build-and-test:
-    runs-on: ubuntu-latest
+  lint:
+    name: fmt + clippy
+    runs-on: ubuntu-24.04
     steps:
-    - uses: actions/checkout@v4
-    - name: Install Rust toolchain
-      uses: dtolnay/rust-toolchain@stable
-      with:
-        components: clippy, rustfmt
-    - name: Check formatting
-      run: cargo fmt --check
-    - name: Build
-      run: cargo build --verbose
-    - name: Clippy
-      run: cargo clippy -- -D warnings
-    - name: Run tests
-      run: cargo test --verbose
+      - uses: actions/checkout@v7
+      - name: cargo fmt --all --check
+        run: cargo fmt --all --check
+      - name: cargo clippy -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  build:
+    name: cargo build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: cargo build
+        run: cargo build --workspace --locked
+
+  test:
+    name: workspace tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: cargo test (whole workspace)
+        run: cargo test --workspace --locked
